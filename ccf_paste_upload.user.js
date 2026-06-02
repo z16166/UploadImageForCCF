@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ET8论坛 粘贴上传图片
 // @namespace    https://bbs.et8.net/
-// @version      6.0.0
-// @description  在发帖/回帖/高级编辑页面，按 Ctrl+V 直接将剪贴板图片上传为附件。
+// @version      6.2.0
+// @description  在发帖/回帖/高级编辑页面，按 Ctrl+V 直接将剪贴板图片上传为附件。如果图片大小超过论坛限制（如PNG/JPG大于1.95MB，BMP大于512KB），将自动转换为JPEG并压缩。
 //               支持：发新帖(newthread)、回帖(newreply)、高级编辑(editpost)。
 //               注意：showthread 内的快速编辑不支持附件上传，请点"进入高级模式"后再使用。
 // @author       Antigravity
@@ -168,6 +168,35 @@
     }
 
     // ═══════════════════════════════════════════════════════════════
+    //  图片格式转换（转为 JPEG）
+    // ═══════════════════════════════════════════════════════════════
+    function convertToJpeg(blob) {
+        return new Promise((resolve) => {
+            const img = new Image();
+            const url = URL.createObjectURL(blob);
+            img.onload = () => {
+                URL.revokeObjectURL(url);
+                const canvas = document.createElement('canvas');
+                canvas.width = img.width;
+                canvas.height = img.height;
+                const ctx = canvas.getContext('2d');
+                // 填充白色背景（防止 PNG 的透明部分变黑）
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0);
+                canvas.toBlob((newBlob) => {
+                    resolve(newBlob || blob); // 转换失败则回退到原文件
+                }, 'image/jpeg', 0.90); // 质量 0.90 兼顾清晰度与体积
+            };
+            img.onerror = () => {
+                URL.revokeObjectURL(url);
+                resolve(blob);
+            };
+            img.src = url;
+        });
+    }
+
+    // ═══════════════════════════════════════════════════════════════
     //  核心：上传图片到 newattachment.php
     // ═══════════════════════════════════════════════════════════════
     async function uploadImage(file) {
@@ -186,22 +215,47 @@
             return;
         }
 
-        const fd = new FormData();
-        for (const [k, v] of Object.entries(params)) fd.append(k, v);
-        fd.append('MAX_FILE_SIZE', '16777216');
-        fd.append('attachment[]', file, file.name);
-        fd.append('upload', '上传');
-
         _uploading = true;
-        mask(true, `正在上传 ${file.name}（${(file.size / 1024).toFixed(1)} KB）…`);
 
         try {
+            let uploadBlob = file;
+
+            // 根据论坛大小限制决定是否需要格式转换/压缩
+            const LIMIT_1_95MB = 1.95 * 1024 * 1024;
+            const LIMIT_512KB = 512 * 1024;
+            let shouldConvert = false;
+
+            if (file.type === 'image/png' || file.type === 'image/gif') {
+                shouldConvert = file.size > LIMIT_1_95MB;
+            } else if (file.type === 'image/bmp') {
+                shouldConvert = file.size > LIMIT_512KB;
+            } else if (file.type !== 'image/jpeg' && file.type !== 'image/jpg') {
+                // 对于其他不常见的剪贴板图片格式（比如 webp），统一转 jpeg
+                shouldConvert = true;
+            } else {
+                // 如果本身是 jpeg，但大小超了，尝试重新压缩
+                shouldConvert = file.size > LIMIT_1_95MB;
+            }
+
+            if (shouldConvert) {
+                mask(true, '正在将图片转换为 JPEG 或进行压缩以满足论坛大小限制…');
+                uploadBlob = await convertToJpeg(file);
+            }
+
+            const finalExt = uploadBlob.type === 'image/jpeg' ? 'image/jpeg' : uploadBlob.type;
+            const finalFile = new File([uploadBlob], randomFilename(finalExt), { type: finalExt });
+
+            const fd = new FormData();
+            for (const [k, v] of Object.entries(params)) fd.append(k, v);
+            fd.append('MAX_FILE_SIZE', '16777216');
+            fd.append('attachment[]', finalFile, finalFile.name);
+            fd.append('upload', '上传');
+
+            mask(true, `正在上传 ${finalFile.name}（${(finalFile.size / 1024).toFixed(1)} KB）…`);
+
             const resp = await fetch(buildUploadUrl(), {
                 method: 'POST', body: fd, credentials: 'include',
             });
-
-            mask(false);
-            _uploading = false;
 
             if (!resp.ok) { toast(`❌ HTTP ${resp.status}，上传失败`, 'err', 6000); return; }
 
@@ -209,14 +263,15 @@
             const errMatch = html.match(/(?:无法|不能|错误|失败|too large|invalid|exceed|超过)[^<]{0,80}/i);
             if (errMatch) { toast(`❌ ${errMatch[0].trim()}`, 'err', 7000); return; }
 
-            toast(`✅ "${file.name}" 上传成功！发帖/保存时附件会自动关联。`, 'ok', 5000);
-            logUpload(file.name, file.size);
+            toast(`✅ "${finalFile.name}" 上传成功！发帖/保存时附件会自动关联。`, 'ok', 5000);
+            logUpload(finalFile.name, finalFile.size);
 
         } catch (err) {
-            mask(false);
-            _uploading = false;
             toast(`❌ 网络错误：${err.message}`, 'err', 6000);
             console.error('[ET8粘贴上传]', err);
+        } finally {
+            mask(false);
+            _uploading = false;
         }
     }
 
